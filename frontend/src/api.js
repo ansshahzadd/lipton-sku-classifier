@@ -47,3 +47,11 @@ export function getImage(id) {
 export function getDashboard() {
   return request("/api/dashboard");
 }
+
+export function reviewDetection(detectionId, action) {
+  return request(`/api/detections/${detectionId}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+}

@@ -5,6 +5,8 @@ import { prettyClassName } from "../lib/detections";
 // page. Every stage always renders, in cascade order, even ones the crop
 // never reached -- that's what makes "where did it stop" legible at a
 // glance instead of just showing the final decision.
+// Order matches the backend cascade in pipeline.py's classify_crop: the
+// guide's order, reject gate before BP target gate (both Stage 3).
 const STAGES = [
   { key: "reject_gate", label: "Reject Gate" },
   { key: "bp_gate", label: "BP Target Gate" },
@@ -15,6 +17,7 @@ const STAGES = [
 const OUTCOME_LABEL = {
   EXACT_SKU: "Classified",
   UNKNOWN: "Unknown",
+  NEEDS_REVIEW: "Needs review — tick/cross on the box to resolve",
   REJECT: "Rejected — invalid crop",
   NON_TARGET: "Rejected — not a Lipton product",
 };
@@ -22,6 +25,7 @@ const OUTCOME_LABEL = {
 const OUTCOME_COLOR = {
   EXACT_SKU: "#7c3aed",
   UNKNOWN: "#eab308",
+  NEEDS_REVIEW: "#f51444",
   REJECT: "rgb(138,138,138)",
   NON_TARGET: "rgb(138,138,138)",
 };
@@ -29,6 +33,7 @@ const OUTCOME_COLOR = {
 const STATE_COLOR = {
   pass: "#16a34a",
   fail: "#dc2626",
+  review: "#f51444",
   skip: "var(--s-border-subdued)",
 };
 
@@ -60,7 +65,7 @@ function formatDuration(seconds) {
   return `${seconds.toFixed(1)}s`;
 }
 
-function describeStep(stage, step) {
+function describeStep(stage, step, stepsByStage) {
   if (!step) {
     return { state: "skip", title: "Not reached", detail: "The pipeline stopped at an earlier stage." };
   }
@@ -93,6 +98,15 @@ function describeStep(stage, step) {
     };
   }
   if (stage === "ocr") {
+    if (step.review_suggestion) {
+      const skuClass = stepsByStage?.sku_head?.top_class;
+      return {
+        state: "review",
+        title: `Disagreement — OCR suggests ${prettyClassName(step.review_suggestion)}`,
+        detail: `SKU head predicted ${prettyClassName(skuClass)}, but OCR's keyword evidence points at `
+          + `${prettyClassName(step.review_suggestion)} instead. Resolve with the tick/cross on the box.`,
+      };
+    }
     return {
       state: step.passed ? "pass" : "fail",
       title: step.passed ? `Confirmed ${prettyClassName(step.matched_class)}` : "Could not confirm",
@@ -169,7 +183,7 @@ export default function PipelineSidebar({ detection, timings }) {
       <span style={{ fontSize: 11, lineHeight: "12px", fontWeight: 600, marginBottom: 4 }}>Pipeline breakdown</span>
       {STAGES.map(({ key, label }) => {
         const step = stepsByStage[key];
-        const { state, title, detail } = describeStep(key, step);
+        const { state, title, detail } = describeStep(key, step, stepsByStage);
         return (
           <div
             key={key}

@@ -30,6 +30,51 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8000")
 UNKNOWN_COLOR = "#eab308"
 EXACT_SKU = "EXACT_SKU"
 UNKNOWN = "UNKNOWN"
+NEEDS_REVIEW = "NEEDS_REVIEW"
+
+# Numeric SKU codes for the Dashboard's per-class table. There's no
+# verified class->code mapping anywhere in this project (not in
+# catalog_32class.txt, not in class_keywords.json) -- these are the
+# engineering guide PDF's 32 codes (10012, 10014, ..., 10663) applied
+# POSITIONALLY against catalog_32class.txt's own order (the order the SKU
+# head's output indices actually correspond to), per explicit instruction.
+# Unverified against any real inventory system; purely a display label.
+_CATALOG_ORDER = (
+    "bbrl-100", "bbrl-400g", "lipton-earl-grey-25", "lipton-earl-grey-50",
+    "lipton-english-breakfast-25", "lipton-english-breakfast-50",
+    "lipton-green-tea-lemon-100", "lipton-green-tea-lemon-25", "lipton-green-tea-lemon-50",
+    "lipton-green-tea-mint-100", "lipton-green-tea-mint-25", "lipton-green-tea-mint-50",
+    "lipton-green-tea-pure-100", "lipton-green-tea-pure-25", "lipton-green-tea-pure-50",
+    "lipton-anise", "lipton-camomile", "lipton-hibiscus", "lipton-lemon-ginger",
+    "lipton-pepermint", "lipton-after-meal", "lipton-extra-strong", "lipton-matcha",
+    "lipton-quiet-moments", "lipton-sweet-nights", "lipton-yellow-label-100",
+    "lipton-yellow-label-100g", "lipton-yellow-label-200", "lipton-yellow-label-200g",
+    "lipton-yellow-label-25", "lipton-yellow-label-400g", "lipton-yellow-label-800g",
+)
+_GUIDE_CODES = (
+    "10012", "10014", "10015", "10016", "10017", "10018", "10019", "10020",
+    "10021", "10023", "10024", "10025", "10026", "10027", "10028", "10029",
+    "10030", "10031", "10032", "10033", "10034", "10035", "10036", "10037",
+    "10038", "10040", "10041", "10659", "10660", "10661", "10662", "10663",
+)
+SKU_CODES = dict(zip(_CATALOG_ORDER, _GUIDE_CODES))
+
+# Dashboard display order (alphabetical-ish, matches how the class list was
+# given) -- independent of _CATALOG_ORDER above, which only exists for the
+# code mapping. Color stability only needs to come from the frontend's own
+# fixed index over this same order, not from this array's position.
+CLASS_ORDER = (
+    "bbrl-100", "bbrl-400g", "lipton-after-meal", "lipton-anise", "lipton-camomile",
+    "lipton-earl-grey-25", "lipton-earl-grey-50", "lipton-english-breakfast-25",
+    "lipton-english-breakfast-50", "lipton-extra-strong", "lipton-green-tea-lemon-25",
+    "lipton-green-tea-lemon-50", "lipton-green-tea-lemon-100", "lipton-green-tea-mint-25",
+    "lipton-green-tea-mint-50", "lipton-green-tea-mint-100", "lipton-green-tea-pure-25",
+    "lipton-green-tea-pure-50", "lipton-green-tea-pure-100", "lipton-hibiscus",
+    "lipton-lemon-ginger", "lipton-matcha", "lipton-pepermint", "lipton-quiet-moments",
+    "lipton-sweet-nights", "lipton-yellow-label-25", "lipton-yellow-label-100",
+    "lipton-yellow-label-100g", "lipton-yellow-label-200", "lipton-yellow-label-200g",
+    "lipton-yellow-label-400g", "lipton-yellow-label-800g",
+)
 
 _POOL = psycopg2.pool.ThreadedConnectionPool(
     1,
@@ -128,12 +173,15 @@ def save_image_result(image_id, filename, image_bytes, content_type, image_width
 
     Status rule (matches the Uploads/Rejected copy already in the
     frontend): approved when verified (EXACT_SKU) crops are at least as
-    numerous as true UNKNOWN crops. REJECT (unusable crop, failed the
-    validity gate) and NON_TARGET (not a BP product at all) crops are
-    excluded from this comparison entirely -- a shelf full of blurry/
-    off-target crops shouldn't tip an otherwise-clean image into
-    "rejected" just because they got folded into the same bucket as
-    genuine classification ambiguity.
+    numerous as true UNKNOWN crops -- a straight ratio between "confidently
+    classified" and "confirmed Lipton product, but no confident SKU match".
+    REJECT crops are excluded entirely: REJECT now covers both a degraded
+    crop and a confirmed non-target product (see pipeline.classify_crop),
+    and neither of those should count against the image -- a shelf full of
+    ordinary competitor products shouldn't tip an otherwise-clean image
+    into "rejected" just because other brands were on the shelf.
+    NEEDS_REVIEW crops are excluded too -- a pending human decision,
+    counted only once review_detection() resolves it one way or the other.
     """
     verified_count = sum(1 for d in detections if d["decision"] == EXACT_SKU)
     unknown_count = sum(1 for d in detections if d["decision"] == UNKNOWN)
@@ -188,6 +236,73 @@ def save_image_timings(image_id, timings):
     _release(conn)
 
 
+def review_detection(detection_id, action):
+    """Resolves a NEEDS_REVIEW detection (SKU head said one class, OCR's
+    keyword evidence pointed at a different one -- see
+    pipeline.classify_crop) by a human's tick/cross choice:
+
+      "accept_sku_head" -> trust the SKU head's original prediction,
+                           becomes EXACT_SKU with that class.
+      "mark_unknown"    -> neither side is trusted enough, becomes UNKNOWN.
+
+    There's deliberately no third action to accept OCR's suggested class
+    instead -- see pipeline.py's NEEDS_REVIEW comment for why.
+
+    Recomputes and persists the parent image's verified/unknown counts and
+    approved/rejected status afterward, same formula as save_image_result,
+    so the Preview page's tallies and folder placement update immediately
+    on the same call rather than needing a separate recompute step.
+    """
+    if action not in ("accept_sku_head", "mark_unknown"):
+        raise ValueError(f"Unknown review action: {action!r}")
+
+    conn = _connect()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT image_id, decision, diagnostics FROM detections WHERE id = %s",
+        (detection_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        _release(conn)
+        return None
+    if row["decision"] != NEEDS_REVIEW:
+        _release(conn)
+        raise ValueError(
+            f"Detection {detection_id} is {row['decision']!r}, not NEEDS_REVIEW -- nothing to review."
+        )
+
+    if action == "accept_sku_head":
+        sku_step = next((s for s in (row["diagnostics"] or []) if s.get("stage") == "sku_head"), None)
+        top_class = sku_step["top_class"] if sku_step else None
+        if top_class is None:
+            _release(conn)
+            raise ValueError(f"Detection {detection_id} has no recorded SKU head class to accept.")
+        cur.execute(
+            "UPDATE detections SET decision = %s, class_name = %s WHERE id = %s",
+            (EXACT_SKU, top_class, detection_id),
+        )
+    else:
+        cur.execute(
+            "UPDATE detections SET decision = %s, class_name = NULL WHERE id = %s",
+            (UNKNOWN, detection_id),
+        )
+
+    image_id = row["image_id"]
+    cur.execute("SELECT decision FROM detections WHERE image_id = %s", (image_id,))
+    decisions = [d["decision"] for d in cur.fetchall()]
+    verified_count = sum(1 for d in decisions if d == EXACT_SKU)
+    unknown_count = sum(1 for d in decisions if d == UNKNOWN)
+    status = "approved" if verified_count >= unknown_count else "rejected"
+    cur.execute(
+        "UPDATE images SET verified_count = %s, unknown_count = %s, status = %s WHERE id = %s",
+        (verified_count, unknown_count, status, image_id),
+    )
+    conn.commit()
+    _release(conn)
+    return get_image(image_id)
+
+
 def _row_to_summary(row):
     return {
         "id": row["id"],
@@ -207,12 +322,13 @@ def _row_to_summary(row):
 def _detections_for(conn, image_id):
     cur = conn.cursor()
     cur.execute(
-        "SELECT class_name, decision, score, x1, y1, x2, y2, diagnostics FROM detections WHERE image_id = %s ORDER BY id",
+        "SELECT id, class_name, decision, score, x1, y1, x2, y2, diagnostics FROM detections WHERE image_id = %s ORDER BY id",
         (image_id,),
     )
     rows = cur.fetchall()
     return [
         {
+            "id": r["id"],
             "class_name": r["class_name"],
             "decision": r["decision"],
             "score": r["score"],
@@ -270,81 +386,153 @@ def get_image_file(image_id):
 
 
 def dashboard_data():
-    """Aggregation ported from the mock Dashboard.jsx page, now computed
-    over real persisted images/detections instead of the 6-item mock
-    catalog."""
+    """Per-SKU and processing-speed aggregation for the Dashboard page.
+
+    found[class]     -- the SKU head's top_class guess was this class,
+                         across every decision it can lead to (EXACT_SKU,
+                         UNKNOWN, NEEDS_REVIEW) -- a classification attempt,
+                         independent of whether OCR later confirmed it.
+    confirmed[class]  -- OCR actually confirmed this as the final class
+                         (decision == EXACT_SKU, using the final class_name,
+                         which can differ from top_class if OCR resolved a
+                         same-family size-variant sibling).
+    Both are scoped to approved images only, matching "Shelf images
+    processed" meaning "count of approved images" in the KPI row -- a
+    rejected image's contents aren't part of the counted pipeline.
+
+    reviewCases -- derived from the stored diagnostics, not a separate
+    table: any detection whose OCR step ever set a review_suggestion was,
+    at some point, a NEEDS_REVIEW case. Still NEEDS_REVIEW now -> "Open";
+    anything else -> "Resolved" (review_detection() overwrites decision/
+    class_name but never touches the stored diagnostics, so this stays
+    derivable forever). Scans every image regardless of status -- a review
+    case is actionable regardless of which folder the image landed in.
+    """
     conn = _connect()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM images WHERE status = 'approved' ORDER BY created_at DESC")
-    approved_rows = cur.fetchall()
-    cur.execute("SELECT * FROM images WHERE status = 'rejected'")
-    rejected_rows = cur.fetchall()
+    cur.execute("SELECT id, filename, status, timings, image_width, image_height FROM images")
+    images = cur.fetchall()
+    image_by_id = {r["id"]: r for r in images}
+    approved_images = sum(1 for r in images if r["status"] == "approved")
+    rejected_images = sum(1 for r in images if r["status"] == "rejected")
 
-    classified = sum(r["verified_count"] + r["unknown_count"] for r in approved_rows)
-    verified = sum(r["verified_count"] for r in approved_rows)
-    unknown_in_uploads = sum(r["unknown_count"] for r in approved_rows)
-    unknown_in_rejected = sum(r["unknown_count"] for r in rejected_rows)
-
-    per_class = {}
-    for r in approved_rows:
-        cur.execute(
-            "SELECT class_name FROM detections WHERE image_id = %s AND decision = 'EXACT_SKU'",
-            (r["id"],),
-        )
-        for d in cur.fetchall():
-            per_class[d["class_name"]] = per_class.get(d["class_name"], 0) + 1
-
-    sku_rows = [
-        {"name": name, "color": class_color(name), "classified": n, "verified": n, "rejected": 0}
-        for name, n in sorted(per_class.items(), key=lambda kv: -kv[1])
-    ]
-    sku_rows.append({
-        "name": "Unknown", "color": UNKNOWN_COLOR,
-        "classified": unknown_in_uploads, "verified": 0, "rejected": unknown_in_uploads,
-    })
-
-    image_rows = [
-        {
-            "id": r["id"],
-            "name": r["filename"],
-            "classified": r["verified_count"] + r["unknown_count"],
-            "verified": r["verified_count"],
-            "rejected": r["unknown_count"],
-        }
-        for r in approved_rows
-    ]
-
+    cur.execute(
+        "SELECT id, image_id, class_name, decision, diagnostics, x1, y1, x2, y2 "
+        "FROM detections ORDER BY image_id, id"
+    )
+    all_detections = cur.fetchall()
     _release(conn)
+
+    found = {cls: 0 for cls in CLASS_ORDER}
+    confirmed = {cls: 0 for cls in CLASS_ORDER}
+    review_cases = []
+    crop_index = {}
+
+    for d in all_detections:
+        image_id = d["image_id"]
+        crop_index[image_id] = crop_index.get(image_id, -1) + 1
+        idx = crop_index[image_id]
+
+        img_row = image_by_id.get(image_id)
+        is_approved = img_row is not None and img_row["status"] == "approved"
+
+        diagnostics = d["diagnostics"] or []
+        sku_step = next((s for s in diagnostics if s.get("stage") == "sku_head"), None)
+        top_class = sku_step["top_class"] if sku_step else None
+        # Rows saved before this session's diagnostic capture existed have
+        # no sku_head step at all (top_class is None) even though they're
+        # confirmed EXACT_SKU -- without this fallback they'd count toward
+        # confirmed but never found, undercounting found and making
+        # confirmed/found exceed 100%. The final class_name is the best
+        # available stand-in for an EXACT_SKU row missing that diagnostic.
+        if top_class is None and d["decision"] == EXACT_SKU:
+            top_class = d["class_name"]
+
+        if is_approved and top_class in found:
+            found[top_class] += 1
+        if is_approved and d["decision"] == EXACT_SKU and d["class_name"] in confirmed:
+            confirmed[d["class_name"]] += 1
+
+        ocr_step = next((s for s in diagnostics if s.get("stage") == "ocr"), None)
+        review_suggestion = ocr_step.get("review_suggestion") if ocr_step else None
+        if review_suggestion:
+            review_cases.append({
+                "id": str(d["id"]),
+                "imageId": image_id,
+                "imageName": img_row["filename"] if img_row else image_id,
+                "imageStatus": img_row["status"] if img_row else "approved",
+                "cropIndex": idx,
+                # Lets the review table render the actual cropped product
+                # region (CSS background-crop against the full photo)
+                # instead of a flat color swatch -- bbox + the full image's
+                # dimensions are both needed to compute the crop/scale.
+                "bbox": [d["x1"], d["y1"], d["x2"], d["y2"]],
+                "imageUrl": f"{PUBLIC_BASE_URL}/api/images/{image_id}/file",
+                "imageWidth": img_row["image_width"] if img_row else None,
+                "imageHeight": img_row["image_height"] if img_row else None,
+                "suggestedSkuCode": SKU_CODES.get(review_suggestion, review_suggestion),
+                # Extends the minimum shape: SkuStat already pairs code with
+                # name, so a review case doing the same keeps the review
+                # table's crop-thumbnail color lookup from needing a
+                # fragile code->name reverse lookup of its own.
+                "suggestedSkuName": review_suggestion,
+                "status": "Open" if d["decision"] == NEEDS_REVIEW else "Resolved",
+            })
+
+    # Safety floor: confirmed can still legitimately exceed a class's own
+    # found count from a cross-class OCR correction (the BBRL override, by
+    # design, can confirm BBRL from a crop whose SKU head top_class was a
+    # totally different class -- that correction is intentional, not a
+    # bug). Every confirmed instance was "found" in some sense even when
+    # our bookkeeping attributed the find elsewhere, so accuracy is never
+    # allowed to display above 100%.
+    for cls in CLASS_ORDER:
+        if confirmed[cls] > found[cls]:
+            found[cls] = confirmed[cls]
+
+    skus = [
+        {"code": SKU_CODES.get(cls, cls), "name": cls, "found": found[cls], "confirmed": confirmed[cls]}
+        for cls in CLASS_ORDER
+    ]
+
+    timed = [r["timings"]["total"] for r in images if r.get("timings") and "total" in r["timings"]]
+    total_seconds = sum(timed)
+    avg_seconds_per_image = (total_seconds / len(timed)) if timed else 0.0
+    max_seconds_per_image = max(timed) if timed else 0.0
+
     return {
-        "approved_total": len(approved_rows),
-        "stats": {
-            "classified": classified,
-            "verified": verified,
-            "rejected_images": len(rejected_rows),
-            "unknown_in_uploads": unknown_in_uploads,
-            "unknown_in_rejected": unknown_in_rejected,
-        },
-        "sku_rows": sku_rows,
-        "image_rows": image_rows,
+        "approvedImages": approved_images,
+        "rejectedImages": rejected_images,
+        "skus": skus,
+        "reviewCases": review_cases,
+        "avgSecondsPerImage": avg_seconds_per_image,
+        "maxSecondsPerImage": max_seconds_per_image,
+        # Extends the minimum shape: the processing-speed tiles need the
+        # raw total (and how many images contributed to it) to compute
+        # "time per product" and "total processing time" correctly --
+        # back-deriving total = avg * approvedImages would be wrong
+        # whenever an approved image predates the timings feature (null
+        # timings) and so never contributed to the average at all.
+        "totalSeconds": total_seconds,
+        "timedImages": len(timed),
     }
 
 
-def match_reference_embeddings(embedding):
-    """Per-class best cosine match against the reference gallery, scored
-    0-100 like the pre-Postgres brute-force Python loop. Returns
-    [(class_name, score), ...] sorted best first."""
+def get_all_reference_embeddings():
+    """Every individual reference row (not aggregated per class) -- used
+    once at startup by pipeline.load_reference_gallery to build a resident
+    in-process matrix, instead of every crop that reaches the cosine
+    fallback (SKU head absent) paying a Postgres round trip. Returns
+    [(class_name, embedding_ndarray), ...]; register_vector already
+    decodes the VECTOR column into a numpy array on fetch."""
     conn = _connect()
     cur = conn.cursor()
-    cur.execute(
-        """SELECT class_name, MAX(1 - (embedding <=> %s)) * 100.0 AS score
-           FROM reference_embeddings
-           GROUP BY class_name
-           ORDER BY score DESC""",
-        (embedding,),
-    )
+    cur.execute("SELECT class_name, embedding FROM reference_embeddings")
     rows = cur.fetchall()
     _release(conn)
-    return [(r["class_name"], float(r["score"])) for r in rows]
+    # register_vector decodes the column into a pgvector Vector wrapper
+    # here, not a plain ndarray -- .to_numpy() unwraps it.
+    return [(r["class_name"], r["embedding"].to_numpy()) for r in rows]
 
 
 def bulk_insert_reference_embeddings(rows):

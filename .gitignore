@@ -36,3 +36,9 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
+
+# Model weights, embeddings caches and training crops -- too large for git (backed up outside the repo)
+*.pt
+*.npz
+backend/training/**/*.jpg
+backend/training/**/classified_target/

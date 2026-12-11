@@ -34,11 +34,12 @@ def _cuda_sync():
         torch.cuda.synchronize()
 
 
-# Buckets match the stages in the engineering guide's cascade, split where
-# the guide's "gallery load" + "cosine similarity" collapsed into a single
-# pgvector query (storage.match_reference_embeddings) once embeddings moved
-# into Postgres -- there's no separate in-process gallery/cosine step left
-# to time apart, so both are reported under "match".
+# Buckets match the stages in the engineering guide's cascade. "Gallery
+# load" isn't its own per-request bucket -- pipeline.load_reference_gallery
+# builds the resident cosine-fallback matrix once, at startup, not on the
+# request path -- so only the per-crop cosine matmul (when the SKU head is
+# absent) or SKU head forward pass (when it's present) is timed here,
+# under "match".
 FIELDS = (
     "detect",
     "crop_prep",
@@ -167,7 +168,7 @@ def log_startup_info(
     if scoring_mode is not None:
         lines += [
             "-" * (width + 20),
-            f"{'Reject gate (drop unusable crops)':<{width}}: {'ACTIVE' if reject_gate_active else 'inactive (file missing)'}",
+            f"{'Reject gate (drop unusable crops)':<{width}}: {'ACTIVE' if reject_gate_active else 'inactive (disabled or file missing)'}",
             f"{'BP target gate (drop non-target crops)':<{width}}: {'ACTIVE' if bp_gate_active else 'inactive (file missing)'}",
             f"{'32-class SKU head (trained classifier)':<{width}}: {'ACTIVE' if sku_head_active else 'inactive (file missing)'}",
             f"{'Classification mode this run':<{width}}: {scoring_mode}",

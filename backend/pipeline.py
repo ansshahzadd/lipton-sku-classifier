@@ -65,13 +65,13 @@ JPEG_QUALITY = 95
 JPEG_SUBSAMPLING = 0
 
 # ---- Stage 3: GATE ---------------------------------------------------------
-REJECT_GATE_PATH = os.path.join(MODELS_DIR, "REJECT_GATE_DINOV3_MLP_V3.pt")
+REJECT_GATE_PATH = os.path.join(MODELS_DIR, "reject-gate.pt")
 REJECT_GATE_THRESHOLD = 0.279
-BP_TARGET_GATE_PATH = os.path.join(MODELS_DIR, "BP_TARGET_GATE_DINOV3_LOGREG.joblib")
+BP_TARGET_GATE_PATH = os.path.join(MODELS_DIR, "bp-target-gate.joblib")
 BP_TARGET_GATE_THRESHOLD = 0.85
 
 # ---- Stage 4: CLASSIFY -----------------------------------------------------
-SKU_HEAD_PATH = os.path.join(MODELS_DIR, "SKU_32CLASS_DINOV3_MLP.pt")
+SKU_HEAD_PATH = os.path.join(MODELS_DIR, "sku-head-gate.pt")
 CATALOG_PATH = os.path.join(DATA_DIR, "catalog_32class.txt")
 EXACT_SKU_THRESHOLD = 0.875
 MARGIN_FLOOR = 0.0
@@ -118,10 +118,22 @@ GREEN_TEA_MARKER_WORDS_AR = ["شاي", "اخضر"]
 # =============================================================================
 # Decision types (guide stage 6)
 # =============================================================================
+# EXACT_SKU (classified), UNKNOWN (a confirmed target product with no
+# confident SKU match), REJECT (everything that stops earlier -- either
+# the reject gate says the crop is too degraded to trust, or the BP gate
+# says it isn't a Lipton product at all -- no separate NON_TARGET value,
+# a BP-gate failure is REJECT too), and NEEDS_REVIEW: the SKU head
+# predicted one class but OCR's keyword evidence points at a DIFFERENT
+# class entirely (not a same-family size-variant sibling, not BBRL --
+# those still auto-resolve). The guide itself names this as an
+# intentionally allowed abstention ("UNKNOWN / NEEDS REVIEW") rather than
+# forcing an answer -- a human picks, via review_detection(), between the
+# SKU head's original class or UNKNOWN; there's no quick-action path to
+# silently accept OCR's guess instead, on purpose.
 EXACT_SKU = "EXACT_SKU"
 UNKNOWN = "UNKNOWN"
+NEEDS_REVIEW = "NEEDS_REVIEW"
 REJECT = "REJECT"
-NON_TARGET = "NON_TARGET"
 
 
 # =============================================================================
@@ -162,6 +174,21 @@ def make_recognition_crop(pil_image, x1, y1, x2, y2):
 
 @functools.lru_cache(maxsize=1)
 def log_startup_info():
+    # Force every cached loader to run now, synchronously, before the
+    # server accepts its first request -- otherwise each one's one-time
+    # cold-load cost (HuggingFace from_pretrained, PaddleOCR model
+    # construction, ...) gets paid by whichever real upload happens to be
+    # first, not by startup where it belongs.
+    load_yolo_model()
+    load_dinov3_model()
+    load_catalog()
+    load_keywords()
+    load_keywords_ar()
+    load_size_specs()
+    load_ocr_detector()
+    load_ocr_model_en()
+    load_ocr_model_ar()
+    load_reference_gallery()
     timing.log_startup_info(
         DEVICE,
         OCR_DEVICE,
@@ -173,6 +200,7 @@ def log_startup_info():
     )
 
 
+@functools.lru_cache(maxsize=1)
 def load_yolo_model():
     if not os.path.isfile(WEIGHTS_PATH):
         raise FileNotFoundError(
@@ -190,6 +218,26 @@ def load_dinov3_model():
     for p in model.parameters():
         p.requires_grad_(False)
     return processor, model
+
+
+@functools.lru_cache(maxsize=1)
+def load_reference_gallery():
+    """Loads the ~4,800-row reference gallery once, L2-normalises it once,
+    and holds it resident as a single matrix on DINOv3's device -- so the
+    cosine fallback (used only when the SKU head is absent) becomes one
+    matmul instead of a per-crop Postgres round trip. Ready at all times,
+    not built lazily on first fallback use, so the fallback path is never
+    slow the moment it's needed (e.g. the SKU head file gets pulled)."""
+    rows = storage.get_all_reference_embeddings()
+    if not rows:
+        return np.array([]), None
+    class_names = np.array([r[0] for r in rows])
+    matrix = np.stack([np.asarray(r[1], dtype=np.float64) for r in rows])
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    matrix = matrix / norms
+    tensor = torch.from_numpy(matrix).float().to(DEVICE)
+    return class_names, tensor
 
 
 @functools.lru_cache(maxsize=1)
@@ -389,7 +437,7 @@ def embed_crop(crop_img, processor, model):
     inputs = processor(images=img, return_tensors="pt")
     inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
 
-    with torch.no_grad():
+    with torch.inference_mode():
         output = model(**inputs)
 
     cls = output.last_hidden_state[0][0].cpu().numpy().astype(np.float64)
@@ -405,6 +453,59 @@ def embed_crop(crop_img, processor, model):
     return cls
 
 
+# Measured on this machine with scripts/benchmark_embed_batch.py (real
+# 142-crop image): batch 1 ran at 0.275s/crop; every larger size tested
+# (8/16/32/64/96/128) was SLOWER (0.28-0.33s/crop) and used more memory
+# (1.5GB RSS at batch 1 vs 2.5GB at batch 128). With only
+# torch.get_num_threads()==4 on this 8-core box, a single image's forward
+# pass already saturates the available intra-op parallelism -- stacking
+# more images into a batch adds padding/activation memory without
+# unlocking idle compute the way it would on a GPU. Batching is real
+# infrastructure (kept for a future GPU deployment where it likely WOULD
+# help) but is a net loss on THIS hardware, so the default reflects what
+# was actually measured here, not the general GPU-shaped assumption that
+# a bigger batch is always faster. Override via env var only after
+# re-running that benchmark on whatever box this is deployed to.
+EMBED_BATCH_SIZE = int(os.environ.get("EMBED_BATCH_SIZE", "1"))
+
+
+def embed_crops_batch(crop_imgs, processor, model, batch_size=EMBED_BATCH_SIZE):
+    """Same embedding as embed_crop (L2-normalised DINOv3 CLS token), but
+    computed batch_size crops at a time in one forward pass instead of one
+    call per crop -- amortizes DINOv3's fixed per-call overhead (Python/HF
+    dispatch, memory allocation) across the whole batch. Returns a list of
+    embeddings in the same order as crop_imgs.
+
+    Caveat carried over from the single-crop path: a different batch size
+    can make the underlying BLAS pick a different GEMM kernel, shifting a
+    result in the last few floating-point bits. Harmless almost everywhere,
+    but Stage 3/4's gates are hard thresholds, so re-run the parity harness
+    (scripts/parity_harness.py) after changing EMBED_BATCH_SIZE."""
+    if not crop_imgs:
+        return []
+
+    embeddings = []
+    for start in range(0, len(crop_imgs), batch_size):
+        chunk = [c.convert("RGB") for c in crop_imgs[start:start + batch_size]]
+        inputs = processor(images=chunk, return_tensors="pt")
+        inputs = {k: v.to(DEVICE) for k, v in inputs.items()}
+
+        with torch.inference_mode():
+            output = model(**inputs)
+
+        cls = output.last_hidden_state[:, 0, :].cpu().numpy().astype(np.float64)
+        if cls.shape[1] != EMBED_DIM:
+            raise ValueError(
+                f"Backbone produced {cls.shape[1]}-D embeddings, expected {EMBED_DIM}-D."
+            )
+        norms = np.linalg.norm(cls, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        cls = cls / norms
+        embeddings.extend(cls)
+
+    return embeddings
+
+
 # =============================================================================
 # STAGE 3 -- GATE
 # =============================================================================
@@ -412,7 +513,7 @@ def embed_crop(crop_img, processor, model):
 def reject_gate_score(embedding, gate):
     if gate is None:
         return None
-    with torch.no_grad():
+    with torch.inference_mode():
         x = torch.from_numpy(embedding).float().unsqueeze(0).to(DEVICE)
         logit = gate(x)
         return float(torch.sigmoid(logit).squeeze().item())
@@ -429,7 +530,7 @@ def bp_target_gate_score(embedding, gate):
 # =============================================================================
 
 def sku_head_predict(embedding, head, catalog):
-    with torch.no_grad():
+    with torch.inference_mode():
         x = torch.from_numpy(embedding).float().unsqueeze(0).to(DEVICE)
         logits = head(x)
         probs = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
@@ -446,9 +547,21 @@ def sku_head_predict(embedding, head, catalog):
 
 
 def cosine_fallback_predict(embedding):
-    ranked = storage.match_reference_embeddings(embedding)
-    if not ranked:
+    class_names, gallery_matrix = load_reference_gallery()
+    if gallery_matrix is None or len(class_names) == 0:
         return None, 0.0, 0.0, []
+
+    with torch.inference_mode():
+        query = torch.from_numpy(embedding).float().to(DEVICE)
+        sims = (gallery_matrix @ query).cpu().numpy() * 100.0
+
+    # Per-class best match, same "MAX cosine * 100 per class" semantics the
+    # old per-crop SQL query (GROUP BY class_name, MAX(...)) computed.
+    per_class = {}
+    for cls, score in zip(class_names, sims):
+        if cls not in per_class or score > per_class[cls]:
+            per_class[cls] = float(score)
+    ranked = sorted(per_class.items(), key=lambda kv: -kv[1])
 
     top_class, top_score = ranked[0]
     margin = top_score - ranked[1][1] if len(ranked) > 1 else top_score
@@ -616,16 +729,6 @@ def _size_confirmed(class_name, text_a, text_b, ar_a, ar_b, size_specs):
             or _size_confirmed_consensus(number, size_type, ar_a, ar_b))
 
 
-def _resolve_size_variant(flavor_class, text_a, text_b, ar_a, ar_b, size_specs, all_classes):
-    family = _class_family(flavor_class)
-    siblings = [c for c in all_classes if _class_family(c) == family]
-    confirmed = [
-        c for c in siblings
-        if _size_confirmed(c, text_a, text_b, ar_a, ar_b, size_specs)
-    ]
-    return confirmed[0] if len(confirmed) == 1 else None
-
-
 def _best_keyword_match_consensus(text_a, text_b, keywords, exclude_classes=()):
     best_class, best_hits = None, 0
     for class_name, class_keywords in keywords.items():
@@ -663,13 +766,25 @@ def ocr_verify(crop_img, top_class, ocr_model_en, ocr_model_ar, keywords, keywor
 
 
 def _ocr_decide(top_class, text_a, text_b, ar_a, ar_b, keywords, keywords_ar, size_specs):
-    all_classes = list(keywords.keys())
-
     def _finalize(flavor_class):
-        resolved = _resolve_size_variant(
-            flavor_class, text_a, text_b, ar_a, ar_b, size_specs, all_classes
-        )
-        return resolved, text_a, text_b, ar_a, ar_b
+        # No auto-switching to a different pack-size sibling, ever -- OCR's
+        # size evidence only ever confirms or fails to confirm the SKU
+        # head's own predicted class. If flavor_class's own size isn't
+        # confirmed (e.g. its spec says "100g" but the crop's text reads
+        # "100" with no "g"), abstain to UNKNOWN rather than guess at
+        # whichever other sibling the text happens to match.
+        if _size_confirmed(flavor_class, text_a, text_b, ar_a, ar_b, size_specs):
+            return flavor_class, text_a, text_b, ar_a, ar_b, None
+        return None, text_a, text_b, ar_a, ar_b, None
+
+    def _needs_review(suggested_class):
+        # OCR's keyword evidence points at a different class than the SKU
+        # head predicted -- not a same-family size sibling, not BBRL (both
+        # of those still auto-resolve above/below). Too risky to silently
+        # switch classes on a plain keyword-hit-count with no confidence
+        # threshold behind it (the guide calls a confident wrong SKU the
+        # highest-risk error) -- hand it to a human instead.
+        return None, text_a, text_b, ar_a, ar_b, suggested_class
 
     for bbrl_class in BBRL_CLASSES:
         bbrl_kw = keywords.get(bbrl_class, [])
@@ -680,7 +795,7 @@ def _ocr_decide(top_class, text_a, text_b, ar_a, ar_b, keywords, keywords_ar, si
     brand_en = _kw_in_consensus("lipton", text_a, text_b)
     brand_ar = _kw_in_consensus(LIPTON_KEYWORD_AR, ar_a, ar_b)
     if not (brand_en or brand_ar):
-        return None, text_a, text_b, ar_a, ar_b
+        return None, text_a, text_b, ar_a, ar_b, None
 
     if top_class in GREEN_TEA_CLASSES:
         family_en = _any_kw_in_consensus(GREEN_TEA_MARKERS, text_a, text_b)
@@ -696,7 +811,7 @@ def _ocr_decide(top_class, text_a, text_b, ar_a, ar_b, keywords, keywords_ar, si
         if family_en or family_ar:
             if matched_flavor_en or matched_flavor_ar:
                 return _finalize(top_class)
-            return None, text_a, text_b, ar_a, ar_b
+            return None, text_a, text_b, ar_a, ar_b, None
 
         for matched in (matched_flavor_ar, matched_flavor_en):
             if matched and _is_unique_to_family(matched, top_class, keywords, keywords_ar):
@@ -705,8 +820,8 @@ def _ocr_decide(top_class, text_a, text_b, ar_a, ar_b, keywords, keywords_ar, si
         exclude = GREEN_TEA_CLASSES | BBRL_CLASSES
         fallback = _best_keyword_match_consensus(text_a, text_b, keywords, exclude_classes=exclude)
         if fallback is None:
-            return None, text_a, text_b, ar_a, ar_b
-        return _finalize(fallback)
+            return None, text_a, text_b, ar_a, ar_b, None
+        return _needs_review(fallback)
 
     class_keywords = keywords.get(top_class, [])
     class_keywords_ar = keywords_ar.get(top_class, [])
@@ -734,17 +849,21 @@ def _ocr_decide(top_class, text_a, text_b, ar_a, ar_b, keywords, keywords_ar, si
     exclude = GREEN_TEA_CLASSES | BBRL_CLASSES
     fallback = _best_keyword_match_consensus(text_a, text_b, keywords, exclude_classes=exclude)
     if fallback is None:
-        return None, text_a, text_b, ar_a, ar_b
-    return _finalize(fallback)
+        return None, text_a, text_b, ar_a, ar_b, None
+    return _needs_review(fallback)
 
 
 # =============================================================================
 # STAGE 6 -- DECIDE
 # =============================================================================
 
-def classify_crop(crop_img, processor, dino_model, catalog,
+def classify_crop(crop_img, embedding, catalog,
                    reject_gate, bp_gate, sku_head, ocr_model_en, ocr_model_ar,
                    keywords, keywords_ar, size_specs, timings):
+    """embedding is precomputed by the caller (embed_crops_batch, run once
+    for every crop in the image) rather than recomputed here -- Stage 2
+    (embed) runs as one batched pass ahead of this per-crop cascade, not
+    once per call, so it's not timed inside this function anymore."""
     row = {
         "decision": None,
         "matched_class": None,
@@ -760,9 +879,11 @@ def classify_crop(crop_img, processor, dino_model, catalog,
         "steps": [],
     }
 
-    with timings.measure("embed"):
-        embedding = embed_crop(crop_img, processor, dino_model)
-
+    # Guide order: reject gate first (is this even a valid, usable crop),
+    # then BP target gate (is it a Lipton product). Accuracy is identical
+    # either way -- both are independent threshold checks on the same
+    # embedding -- but this matches the guide's cascade and screens out
+    # degenerate crops before asking a brand-identity question about them.
     with timings.measure("gate"):
         valid_prob = reject_gate_score(embedding, reject_gate)
     reject_active = reject_gate is not None
@@ -790,7 +911,7 @@ def classify_crop(crop_img, processor, dino_model, catalog,
         "threshold": BP_TARGET_GATE_THRESHOLD if bp_active else None,
     })
     if bp_active and not bp_passed:
-        row["decision"] = NON_TARGET
+        row["decision"] = REJECT
         return row
 
     if sku_head is not None:
@@ -837,15 +958,13 @@ def classify_crop(crop_img, processor, dino_model, catalog,
             else top_score < COSINE_FALLBACK_THRESHOLD
         )
         if score_too_low and bp_gate is None:
-            row["decision"] = NON_TARGET
-        elif score_too_low:
-            row["decision"] = UNKNOWN
+            row["decision"] = REJECT
         else:
             row["decision"] = UNKNOWN
         return row
 
     timings.m_ocr_attempts += 1
-    verified_class, *_ = ocr_verify(
+    verified_class, text_a, text_b, ar_a, ar_b, review_suggestion = ocr_verify(
         crop_img, top_class, ocr_model_en, ocr_model_ar, keywords, keywords_ar, size_specs, timings
     )
     row["steps"].append({
@@ -853,7 +972,22 @@ def classify_crop(crop_img, processor, dino_model, catalog,
         "active": True,
         "passed": verified_class is not None,
         "matched_class": verified_class,
+        # Set only when OCR's keyword evidence points at a class other
+        # than top_class (not BBRL, not a same-family size sibling) --
+        # the crop needing a human's tick/cross via review_detection().
+        "review_suggestion": review_suggestion,
+        # Raw recognized text from all four passes -- kept here (not just
+        # used transiently) so the parity harness can diff OCR output
+        # itself, not just the final decision it fed into.
+        "text_bicubic_en": text_a,
+        "text_clahe_en": text_b,
+        "text_bicubic_ar": ar_a,
+        "text_clahe_ar": ar_b,
     })
+
+    if review_suggestion is not None:
+        row["decision"] = NEEDS_REVIEW
+        return row
 
     if verified_class is None:
         row["decision"] = UNKNOWN
@@ -912,17 +1046,21 @@ def process_shelf_image(image_bytes, on_progress=None):
             f"SKU head INACTIVE -- falling back to cosine match vs the Postgres reference gallery (threshold {COSINE_FALLBACK_THRESHOLD})"
         ),
         "verify": "OCR: EN + AR branches, consensus = OR across bicubic/CLAHE variants (unchanged by the gate)",
-        "decide": "standard EXACT_SKU / UNKNOWN / REJECT / NON_TARGET rules (unchanged by the gate)",
+        "decide": "EXACT_SKU / UNKNOWN / REJECT rules -- REJECT covers both a degraded crop and a confirmed non-target product",
     }
 
     _report(15, "detecting products")
     crop_imgs, crop_boxes, width, height = run_detection(image_bytes, timings)
 
+    _report(18, "embedding crops")
+    with timings.measure("embed"):
+        embeddings = embed_crops_batch(crop_imgs, processor, dino_model)
+
     total = len(crop_imgs)
     detections = []
-    for i, (crop_img, box) in enumerate(zip(crop_imgs, crop_boxes)):
+    for i, (crop_img, box, embedding) in enumerate(zip(crop_imgs, crop_boxes, embeddings)):
         row = classify_crop(
-            crop_img, processor, dino_model, catalog,
+            crop_img, embedding, catalog,
             reject_gate, bp_gate, sku_head, ocr_model_en, ocr_model_ar,
             keywords, keywords_ar, size_specs, timings,
         )

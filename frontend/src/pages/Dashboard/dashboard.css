@@ -1,0 +1,8 @@
+/* Scoped to the Dashboard page only -- not imported by any other route,
+   so this never affects Home/Uploads/Rejected/Preview's scrollbars. */
+.dashboard-hide-scrollbar {
+  scrollbar-width: none;
+}
+.dashboard-hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}

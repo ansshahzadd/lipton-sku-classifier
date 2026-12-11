@@ -1,0 +1,70 @@
+{
+  "dataset": {
+    "total_rows": 6281,
+    "target_rows": 4799,
+    "non_target_rows": 1482,
+    "train_rows": 5362,
+    "held_out_rows": 919
+  },
+  "new_gate_held_out": {
+    "n": 919,
+    "accuracy": 0.9825897714907508,
+    "non_target": {
+      "precision": 0.9487179487179487,
+      "recall": 1.0,
+      "f1": 0.9736842105263158,
+      "support": 296
+    },
+    "target": {
+      "precision": 1.0,
+      "recall": 0.9743178170144462,
+      "f1": 0.9869918699186991,
+      "support": 623
+    },
+    "confusion_matrix": [
+      [
+        296,
+        0
+      ],
+      [
+        16,
+        607
+      ]
+    ],
+    "bbrl_recall": 0.6129032258064516,
+    "bbrl_n": 31,
+    "other_target_recall": 0.9932432432432432,
+    "other_target_n": 592
+  },
+  "old_gate_held_out_SAME_SPLIT": {
+    "n": 919,
+    "accuracy": 0.9956474428726877,
+    "non_target": {
+      "precision": 0.9866666666666667,
+      "recall": 1.0,
+      "f1": 0.9932885906040269,
+      "support": 296
+    },
+    "target": {
+      "precision": 1.0,
+      "recall": 0.9935794542536116,
+      "f1": 0.9967793880837359,
+      "support": 623
+    },
+    "confusion_matrix": [
+      [
+        296,
+        0
+      ],
+      [
+        4,
+        619
+      ]
+    ],
+    "bbrl_recall": 0.8709677419354839,
+    "bbrl_n": 31,
+    "other_target_recall": 1.0,
+    "other_target_n": 592
+  },
+  "final_gate_path": "/home/ans.shahzad@vaival.tech/Vaival Training/VS Code Projects/lipton-sku-classifier/backend/training/bp-gate/bp_target_gate_new.joblib"
+}

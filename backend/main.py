@@ -17,6 +17,7 @@ import time
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 import pipeline
 import storage
@@ -71,7 +72,6 @@ async def upload_image(file: UploadFile = File(...), progress_id: str | None = F
 
     image_id = storage.new_image_id()
     image_bytes = await file.read()
-    t_start = time.perf_counter()
 
     def _on_progress(percent, stage):
         if progress_id:
@@ -95,6 +95,12 @@ async def upload_image(file: UploadFile = File(...), progress_id: str | None = F
             # multi-file batch doesn't stall everything by saturating the
             # CPU with parallel inference.
             async with PIPELINE_SEMAPHORE:
+                # Started here, not on request arrival -- so an image
+                # queued behind others (PIPELINE_CONCURRENCY=1) doesn't
+                # have that wait time baked into its own "total". This is
+                # this image's actual processing time, not time-since-
+                # upload-request-arrived.
+                t_start = time.perf_counter()
                 result = await run_in_threadpool(
                     pipeline.process_shelf_image, image_bytes, on_progress=_on_progress
                 )
@@ -183,3 +189,22 @@ def get_image_file(image_id: str):
 @app.get("/api/dashboard")
 def get_dashboard():
     return storage.dashboard_data()
+
+
+class ReviewRequest(BaseModel):
+    action: str  # "accept_sku_head" | "mark_unknown"
+
+
+@app.post("/api/detections/{detection_id}/review")
+def review_detection(detection_id: int, body: ReviewRequest):
+    """Resolves a NEEDS_REVIEW detection via a human's tick/cross choice --
+    see storage.review_detection for the two allowed actions. Returns the
+    parent image's full record with updated detections/counts/status so
+    the Preview page can refresh everything from this one response."""
+    try:
+        record = storage.review_detection(detection_id, body.action)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if record is None:
+        raise HTTPException(404, "Detection not found")
+    return record

@@ -15,12 +15,16 @@ import { useState } from "react";
 // to let a parent (e.g. Preview, which needs to know the selection to drive
 // a diagnostics sidebar) own the state; omit both and this component just
 // tracks it internally, as thumbnail-only callers (ImageList) already do.
+//
+// A selected NEEDS_REVIEW box also gets a tick/cross pair in its label --
+// onReview(box, "accept_sku_head" | "mark_unknown") fires on click; the
+// parent is responsible for calling the API and refreshing its data.
 const STRIPES =
   "linear-gradient(to bottom, transparent 32%, rgba(0,0,0,0.06) 32%, rgba(0,0,0,0.06) 33%, transparent 33%, transparent 65%, rgba(0,0,0,0.06) 65%, rgba(0,0,0,0.06) 66%, transparent 66%)";
 
 const DIM_OPACITY = 0.35;
 
-export default function ShelfCanvas({ boxes, height, aspectRatio, showLabels, imageUrl, imageWidth, imageHeight, selected: selectedProp, onSelect }) {
+export default function ShelfCanvas({ boxes, height, aspectRatio, showLabels, imageUrl, imageWidth, imageHeight, selected: selectedProp, onSelect, onReview }) {
   const [internalSelected, setInternalSelected] = useState(null);
   const isControlled = selectedProp !== undefined;
   const selected = isControlled ? selectedProp : internalSelected;
@@ -86,9 +90,43 @@ export default function ShelfCanvas({ boxes, height, aspectRatio, showLabels, im
                   maxWidth: isSelected ? "none" : "calc(100% + 4px)",
                   overflow: isSelected ? "visible" : "hidden",
                   textOverflow: isSelected ? "clip" : "ellipsis",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
                 }}
               >
                 {box.label}
+                {isSelected && box.decision === "NEEDS_REVIEW" && onReview && (
+                  <span style={{ display: "inline-flex", gap: 6, marginLeft: 2 }}>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReview(box, "accept_sku_head");
+                      }}
+                      title="Accept SKU head's class"
+                      style={{ all: "unset", cursor: "pointer", lineHeight: 0, color: "#fff" }}
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="4 12 10 18 20 6" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onReview(box, "mark_unknown");
+                      }}
+                      title="Mark as Unknown"
+                      style={{ all: "unset", cursor: "pointer", lineHeight: 0, color: "#fff" }}
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                        <line x1="5" y1="5" x2="19" y2="19" />
+                        <line x1="19" y1="5" x2="5" y2="19" />
+                      </svg>
+                    </button>
+                  </span>
+                )}
               </span>
             )}
           </div>

@@ -4,6 +4,9 @@ const TONES = {
   info: { bg: "var(--s-badge-info-subdued)", text: "var(--text-info)" },
   success: { bg: "var(--s-badge-success-subdued)", text: "var(--text-success)" },
   critical: { bg: "var(--s-badge-critical-subdued)", text: "var(--text-critical)" },
+  // Literal colors (not design tokens, which don't have a warning tone) --
+  // added for the Dashboard's accuracy badges only, no other page uses it.
+  warning: { bg: "rgb(255,214,164)", text: "rgb(94,66,0)" },
 };
 
 export default function Badge({ tone = "neutral", content }) {

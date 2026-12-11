@@ -17,6 +17,13 @@ const BatchQueueContext = createContext(null);
 // on_progress calls). This polls that instead of running a simulated timer.
 const POLL_MS = 300;
 
+// The pipeline (DINOv3 embed + 4-pass OCR) is CPU-only and single-core-heavy
+// per image -- firing every file in a batch at once pins every core at once
+// and pushes the machine into swap, which makes the backend time out instead
+// of going any faster. Cap how many run at the same time; the rest sit at
+// "queued" until a slot frees up.
+const MAX_CONCURRENT_UPLOADS = 2;
+
 function makeProgressId() {
   if (window.crypto?.randomUUID) return window.crypto.randomUUID();
   return `p-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -32,14 +39,14 @@ export function BatchQueueProvider({ children }) {
       key: Date.now() + "-" + k,
       file: f,
       name: f.name,
-      stage: "Queued…",
+      stage: "queued",
       status: "Processing",
       tone: "info",
       progress: 0,
     }));
-    setQueue((prev) => added.concat(prev).slice(0, 8));
+    setQueue((prev) => added.concat(prev));
 
-    for (const row of added) {
+    function runUpload(row, onSettled) {
       const progressId = makeProgressId();
       const poll = setInterval(() => {
         getUploadProgress(progressId)
@@ -78,8 +85,23 @@ export function BatchQueueProvider({ children }) {
           setQueue((prev) =>
             prev.map((r) => (r.key === row.key ? { ...r, stage: e.message, status: "Error", tone: "critical", progress: 0 } : r))
           );
-        });
+        })
+        .finally(onSettled);
     }
+
+    let next = 0;
+    let active = 0;
+    function pump() {
+      while (active < MAX_CONCURRENT_UPLOADS && next < added.length) {
+        const row = added[next++];
+        active += 1;
+        runUpload(row, () => {
+          active -= 1;
+          pump();
+        });
+      }
+    }
+    pump();
   }, []);
 
   return <BatchQueueContext.Provider value={{ queue, queueFiles, version }}>{children}</BatchQueueContext.Provider>;
